@@ -8,83 +8,206 @@ import (
 	"oblikovati.org/api/client"
 	"oblikovati.org/api/types"
 	"oblikovati.org/api/wire"
+	"oblikovati.org/part-designer/designer/catalog"
 )
 
-// PanelID is the stable dockable-window id the add-in owns.
+// PanelID is the stable Right Dock inspector window identifier owned by Part Designer.
 const PanelID = "com.oblikovati.part-designer.panel"
 
-// Panel control ids. Dropdown/tree/table edits arrive as panel.valueChanged for these; the
-// Place button carries the PartDesigner.Place command, so it arrives as command.started instead.
+// InspectorDefaultWidth is the preferred logical pixel width of the Right Dock inspector.
+const InspectorDefaultWidth = 320
+
+// Accordion and control identifiers surfaced in DockableWindowSpec.Controls.
 const (
-	categoryControlID = "category"
-	standardControlID = "standard"
-	searchControlID   = "search"
-	catalogControlID  = "catalog" // PanelTree of category→family
-	membersControlID  = "members" // PanelTable of the selected family's members
+	filterAccordionID     = "section.filter"
+	calloutAccordionID    = "section.callout"
+	parametersAccordionID = "section.parameters"
+	categoryControlID     = "category"
+	standardControlID     = "standard"
+	searchControlID       = "search"
+	catalogControlID      = "catalog"
+	schematicControlID    = "schematic"
+	membersControlID      = "members"
 )
 
-// ShowPanel creates (or replaces) the Part Designer dockable window, following Inventor's
-// "Place from Content Center" flow: Category/Standard/Search filters over a category TREE
-// (leaves are families) and a member parameter TABLE, plus a Place button (issue #48).
+// ShowPanel creates or refreshes the Part Designer Right Dock inspector window on demand
+// with three collapsible PanelAccordion sections and a pinned Place Standard Part footer.
+//
+//	_, err := eng.ShowPanel()
 func (e *Engine) ShowPanel() (wire.OKResult, error) {
-	return e.api.DockableWindows().Set(wire.DockableWindowSpec{
-		ID:       PanelID,
-		Title:    "Part Designer",
-		Dock:     types.DockRight,
-		Visible:  true,
-		Controls: e.panelControls(),
-	})
+	e.mu.Lock()
+	e.panelOpen = true
+	sel := e.sel.clone()
+	bound := e.bound
+	e.mu.Unlock()
+	return e.api.DockableWindows().Set(e.buildWindowSpec(sel, bound))
 }
 
-// panelControls renders the browser from a snapshot of the current selection (taken under the
-// lock; the catalogue is immutable, so the controls are then built lock-free).
+// buildWindowSpec assembles the complete Tier 3 Right Dock inspector specification.
+func (e *Engine) buildWindowSpec(sel panelState, bound bool) wire.DockableWindowSpec {
+	fam, member := e.selectedFamilyMember(sel)
+	return wire.DockableWindowSpec{
+		ID:          PanelID,
+		Title:       "Part Designer",
+		IconSVG:     windowIconSVG(fam),
+		Dock:        types.DockRight,
+		Placement:   inspectorPlacementSpec(),
+		Visible:     true,
+		Breadcrumbs: panelBreadcrumbs(fam, member),
+		Controls:    e.inspectorControls(sel, fam, member, bound),
+		Footer:      panelFooter(sel, e.catalog != nil),
+	}
+}
+
+// inspectorPlacementSpec declares the on-demand Right Dock placement policy (320px preferred).
+func inspectorPlacementSpec() *wire.DockPlacementSpec {
+	return &wire.DockPlacementSpec{
+		Slot:           types.DockRight,
+		PreferredWidth: InspectorDefaultWidth,
+		MinWidth:       280,
+		MaxWidth:       420,
+		Startup:        types.StartupOnDemand,
+	}
+}
+
+// panelFooter builds the pinned bottom action bar wired to PlaceCommandID.
+func panelFooter(sel panelState, catalogLoaded bool) *wire.PanelFooterSpec {
+	disabled := !catalogLoaded || sel.familyID == "" || sel.memberKey == "" || len(sel.paramErrors) > 0
+	return &wire.PanelFooterSpec{
+		PrimaryLabel:     "Place Standard Part",
+		PrimaryCommandID: PlaceCommandID,
+		PrimaryDisabled:  disabled,
+		HelpContextID:    "part-designer.inspector",
+	}
+}
+
+// windowIconSVG selects the 16x16 Dual-Theme category icon for the active family.
+func windowIconSVG(fam *catalog.Family) string {
+	if fam != nil && len(fam.Category) > 0 {
+		return CategoryIconSVG(fam.Category[0])
+	}
+	return LauncherIconSVG()
+}
+
+// panelBreadcrumbs renders the active category, family standard, and size trail in the header.
+func panelBreadcrumbs(fam *catalog.Family, member catalog.Member) []wire.BreadcrumbItem {
+	if fam == nil {
+		return nil
+	}
+	crumbs := make([]wire.BreadcrumbItem, 0, 3)
+	if len(fam.Category) > 0 {
+		crumbs = append(crumbs, wire.BreadcrumbItem{ID: "cat", Label: fam.Category[0]})
+	}
+	crumbs = append(crumbs, wire.BreadcrumbItem{ID: fam.ID, Label: familyLabel(fam)})
+	if sz := sizeLabel(fam, member); sz != "" && member.Key != "" {
+		crumbs = append(crumbs, wire.BreadcrumbItem{ID: member.Key, Label: sz})
+	}
+	return crumbs
+}
+
+// selectedFamilyMember resolves the currently-selected family and member (zero value if unset).
+func (e *Engine) selectedFamilyMember(sel panelState) (*catalog.Family, catalog.Member) {
+	fam, ok := e.family(sel.familyID)
+	if !ok {
+		return nil, catalog.Member{}
+	}
+	member, _ := fam.Member(sel.memberKey)
+	return fam, member
+}
+
+// panelControls builds the inspector controls from a snapshot of the engine's current state.
 func (e *Engine) panelControls() []wire.PanelControlSpec {
+	e.mu.Lock()
+	sel := e.sel.clone()
+	bound := e.bound
+	e.mu.Unlock()
+	fam, member := e.selectedFamilyMember(sel)
+	return e.inspectorControls(sel, fam, member, bound)
+}
+
+// browserControls builds the three-accordion inspector hierarchy for a given selection state.
+func (e *Engine) browserControls(sel panelState) []wire.PanelControlSpec {
+	fam, member := e.selectedFamilyMember(sel)
+	return e.inspectorControls(sel, fam, member, false)
+}
+
+// inspectorControls constructs the three collapsible PanelAccordion sections (or error banner).
+func (e *Engine) inspectorControls(sel panelState, fam *catalog.Family, member catalog.Member, bound bool) []wire.PanelControlSpec {
 	if e.catalog == nil {
 		return catalogErrorControls(e.catErr)
 	}
-	e.mu.Lock()
-	sel := e.sel
-	e.mu.Unlock()
-	return e.browserControls(sel)
-}
-
-// browserControls builds the browse surface: the three filters, then a category TREE (leaves are
-// families) over a member parameter TABLE, then Place. The tree/table replace the old cascading
-// Part/Size dropdowns (issue #48). The catalogue is immutable, so it is read lock-free here.
-func (e *Engine) browserControls(sel panelState) []wire.PanelControlSpec {
-	fam, _ := e.family(sel.familyID)
+	effective := effectiveMember(fam, member, sel.overrides)
 	return []wire.PanelControlSpec{
-		client.PanelLabel("hdr", "— Standard Parts —"),
-		client.PanelDropdown(categoryControlID, "Category", e.categoryOptions(), orAll(sel.category)),
-		client.PanelDropdown(standardControlID, "Standard", e.standardOptions(), orAll(sel.standard)),
-		client.PanelTextBox(searchControlID, "Search", sel.search),
-		client.PanelTree(catalogControlID, e.treeNodes(sel), sel.familyID),
-		client.PanelTable(membersControlID, tableColumns(fam), tableRows(fam), sel.memberKey),
-		{Kind: types.PanelSeparator},
-		client.PanelButton("place", "Place", PlaceCommandID),
+		e.filterAccordion(sel),
+		calloutAccordion(fam, effective),
+		parametersAccordion(fam, effective, sel, bound),
 	}
 }
 
-// treeNodes builds the family tree filtered by the current Category/Standard/Search selection so
-// the tree honours the filters above it. It re-runs the catalog tree over the filtered families.
+// filterAccordion builds Accordion 1 ("Filter & Family"): Category, Standard, Search, and PanelTree.
+func (e *Engine) filterAccordion(sel panelState) wire.PanelControlSpec {
+	nodes := e.treeNodes(sel)
+	children := []wire.PanelControlSpec{
+		filterDropdown(categoryControlID, "Category", e.categoryOptions(), orAll(sel.category), "Filter families by mechanical category."),
+		filterDropdown(standardControlID, "Standard", e.standardOptions(), orAll(sel.standard), "Filter families by standards body (ISO, DIN, ASME, EN, AISC)."),
+		searchFilterBox(sel.search),
+		client.PanelTree(catalogControlID, nodes, sel.familyID),
+	}
+	if len(nodes) == 0 {
+		children = append(children, wire.PanelControlSpec{
+			Kind: types.PanelCallout, ID: "filter.empty", CalloutSeverity: types.CalloutInfo,
+			Text: "No standard part families match the active filter.",
+		})
+	}
+	return wire.PanelControlSpec{Kind: types.PanelAccordion, ID: filterAccordionID, Title: "Filter & Family", Children: children}
+}
+
+// filterDropdown creates a PanelDropdown with a hover tooltip.
+func filterDropdown(id, label string, options []string, value, tooltip string) wire.PanelControlSpec {
+	ctrl := client.PanelDropdown(id, label, options, value)
+	ctrl.Tooltip = tooltip
+	return ctrl
+}
+
+// searchFilterBox creates the free-text search input with placeholder and tooltip metadata.
+func searchFilterBox(query string) wire.PanelControlSpec {
+	ctrl := client.PanelTextBox(searchControlID, "Search", query)
+	ctrl.Placeholder = "ISO 4017, M8, 6205..."
+	ctrl.Tooltip = "Search standard numbers, family names, or size designations."
+	return ctrl
+}
+
+// calloutAccordion builds Accordion 2 ("2D Parametric Callout") containing the SVG schematic.
+func calloutAccordion(fam *catalog.Family, member catalog.Member) wire.PanelControlSpec {
+	return wire.PanelControlSpec{
+		Kind:  types.PanelAccordion,
+		ID:    calloutAccordionID,
+		Title: "2D Parametric Callout",
+		Children: []wire.PanelControlSpec{{
+			Kind:   types.PanelCanvas2D,
+			ID:     schematicControlID,
+			Canvas: BuildFamilySchematic(fam, member),
+		}},
+	}
+}
+
+// treeNodes builds the filtered category-to-family tree for the PanelTree control.
 func (e *Engine) treeNodes(sel panelState) []wire.TreeNode {
 	return familyTreeNodes(e.filteredTree(sel))
 }
 
-// catalogErrorControls is shown when the embedded catalogue failed to load (a build-time
-// bug), so the failure is visible rather than an empty panel.
+// catalogErrorControls renders a structured error banner when the embedded catalogue is unavailable.
 func catalogErrorControls(err error) []wire.PanelControlSpec {
 	msg := "Standard-parts catalogue failed to load."
 	if err != nil {
 		msg = "Catalogue error: " + err.Error()
 	}
-	return []wire.PanelControlSpec{
-		client.PanelLabel("hdr", "— Part Designer —"),
-		client.PanelLabel("err", msg),
-	}
+	return []wire.PanelControlSpec{{
+		Kind: types.PanelCallout, ID: "err", CalloutSeverity: types.CalloutError, Text: msg,
+	}}
 }
 
-// categoryOptions lists "All" plus the distinct top-level categories, sorted.
+// categoryOptions lists "All" followed by the sorted distinct top-level categories.
 func (e *Engine) categoryOptions() []string {
 	seen := map[string]bool{}
 	var segs []string
@@ -98,12 +221,12 @@ func (e *Engine) categoryOptions() []string {
 	return append([]string{allOption}, segs...)
 }
 
-// standardOptions lists "All" plus the catalogue's standards bodies.
+// standardOptions lists "All" followed by the catalogue's standards bodies.
 func (e *Engine) standardOptions() []string {
 	return append([]string{allOption}, e.catalog.Standards()...)
 }
 
-// orAll renders an empty filter as the "All" sentinel for the dropdown's current value.
+// orAll renders an empty filter string as the "All" sentinel.
 func orAll(value string) string {
 	if value == "" {
 		return allOption

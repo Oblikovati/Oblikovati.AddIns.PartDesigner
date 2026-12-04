@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" role="img" aria-label="Fasteners Family">
+  <title>Fasteners Family</title>
+  <desc>Bolts, screws, nuts, and washers.</desc>
+  <g id="layer-body">
+    <rect x="6.0" y="6.8" width="4.0" height="7.6" rx="0.6" class="f-icon-body-front s-icon-body-stroke" fill="#9EA6B8" stroke="#181B22" stroke-width="0.95"/>
+  </g>
+  <g id="layer-accent">
+    <polygon points="8,1.8 12.6,4.0 8,6.2 3.4,4.0" class="f-icon-mod-top s-icon-mod-stroke" fill="#B4AAFF" stroke="#1D1840" stroke-width="0.95" stroke-linejoin="round"/>
+    <rect x="3.4" y="4.0" width="9.2" height="2.8" class="f-icon-mod-front s-icon-mod-stroke" fill="#8172FA" stroke="#1D1840" stroke-width="0.95"/>
+  </g>
+</svg>

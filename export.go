@@ -6,10 +6,10 @@
 // loaded by the Oblikovati host at runtime. It implements the C ABI in oblikovati_addin.h
 // (vendored from the oblikovati.org/api module into ./include by `make sync-header`): on
 // Activate it constructs the part-designer engine (package designer) bound to the host
-// through the host-supplied callback, and shows the standard-parts dockable window. The
-// host owns the model; this library owns the standards catalogue + procedural part
-// generation that drives the host to realize a placed part as parameters + sketches +
-// features.
+// through the host-supplied callback and registers its commands; the Right Dock inspector
+// opens on demand when invoked. The host owns the model; this library owns the standards
+// catalogue + procedural part generation that drives the host to realize a placed part as
+// parameters + sketches + features.
 package main
 
 /*
@@ -68,10 +68,9 @@ func ObkAddInActivate(call C.ObkHostCall, freeFn C.ObkHostFree) C.int {
 	// IMPORTANT: make NO host calls on THIS goroutine. Activation runs on the host's
 	// session goroutine BEFORE the frame loop starts; a host call blocks until the frame
 	// loop drains the dispatcher, so calling the host here deadlocks the head (a black,
-	// unrendered window). Run the one-time setup (register command + show panel) on a
-	// separate goroutine, where the now-running frame loop drains its host calls — the
-	// same pattern the MCP bridge uses to serve its HTTP handlers off the session
-	// goroutine.
+	// unrendered window). Run the one-time setup (command registration) on a separate
+	// goroutine, where the now-running frame loop drains its host calls — the same pattern
+	// the MCP bridge uses to serve its HTTP handlers off the session goroutine.
 	go func() { _ = eng.Setup() }()
 	return C.OBK_OK
 }

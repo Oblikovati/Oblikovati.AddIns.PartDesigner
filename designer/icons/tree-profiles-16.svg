@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" role="img" aria-label="Structural Profiles">
+  <title>Structural Profiles</title>
+  <desc>ISO/DIN structural I-beams, channels, and T-slots.</desc>
+  <g id="layer-body">
+    <path d="M3,2.5 H13 V5.0 H9.5 V11.0 H13 V13.5 H3 V11.0 H6.5 V5.0 H3 Z" class="f-icon-surf-front s-icon-surf-stroke" fill="#F59E0B" stroke="#2E1D05" stroke-width="1.0" stroke-linejoin="round"/>
+  </g>
+</svg>

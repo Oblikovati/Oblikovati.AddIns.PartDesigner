@@ -3,6 +3,7 @@
 package designer
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -11,55 +12,71 @@ import (
 	"oblikovati.org/part-designer/designer/catalog"
 )
 
-// controlByID finds a panel control by id.
+// controlByID recursively searches controls and nested container Children by control ID.
 func controlByID(controls []wire.PanelControlSpec, id string) (wire.PanelControlSpec, bool) {
 	for _, c := range controls {
 		if c.ID == id {
 			return c, true
 		}
+		if found, ok := controlByID(c.Children, id); ok {
+			return found, true
+		}
 	}
 	return wire.PanelControlSpec{}, false
 }
 
-// TestPanelShowsBrowseSurface checks the panel renders the Category/Standard/Search filters
-// (fed by the catalogue) plus the catalog tree + members table, and a Place button wired to the
-// Place command. Supersedes the old dropdown-based TestPanelShowsCascadingBrowser (issue #48):
-// the Part/Size dropdowns are gone, replaced by a PanelTree over a PanelTable.
+// countKinds recursively tallies PanelControlKind counts across nested containers.
+func countKinds(controls []wire.PanelControlSpec, counts map[types.PanelControlKind]int) {
+	for _, c := range controls {
+		counts[c.Kind]++
+		countKinds(c.Children, counts)
+	}
+}
+
+// TestPanelShowsBrowseSurface checks ShowPanel renders the three Tier 3 PanelAccordion
+// sections (Filter & Family, 2D Parametric Callout, Standard Designations & Parameters)
+// plus the pinned Place Standard Part footer.
 func TestPanelShowsBrowseSurface(t *testing.T) {
 	host := newFakeHost()
 	e := NewEngine(host)
 	if _, err := e.ShowPanel(); err != nil {
 		t.Fatalf("ShowPanel error = %v", err)
 	}
-	controls := host.windows[0].Controls
+	win := host.windows[0]
+	controls := win.Controls
+	if len(controls) != 3 {
+		t.Fatalf("top-level controls = %d, want 3 PanelAccordion sections", len(controls))
+	}
+	wantTitles := []string{"Filter & Family", "2D Parametric Callout", "Standard Designations & Parameters"}
+	for i, want := range wantTitles {
+		if controls[i].Kind != types.PanelAccordion || controls[i].Title != want {
+			t.Errorf("accordion[%d] = {%v %q}, want PanelAccordion %q", i, controls[i].Kind, controls[i].Title, want)
+		}
+	}
 
 	std, ok := controlByID(controls, standardControlID)
 	if !ok || !contains(std.Options, "ISO") || !contains(std.Options, "DIN") {
 		t.Errorf("standard options = %v, want All + ISO + DIN", std.Options)
 	}
 	tree, ok := controlByID(controls, catalogControlID)
-	if !ok || len(tree.Nodes) == 0 {
-		t.Fatal("catalog tree control missing or empty")
+	if !ok || len(tree.Nodes) == 0 || tree.Value == "" {
+		t.Fatalf("catalog tree missing, empty, or unselected: ok=%v nodes=%d val=%q", ok, len(tree.Nodes), tree.Value)
 	}
-	// A default family + first size are always selected (the first family id-sorted, whichever
-	// it is) so the panel opens ready to place.
-	if tree.Value == "" {
-		t.Errorf("default tree selection = %q, want a family ID", tree.Value)
+	canvas, ok := controlByID(controls, schematicControlID)
+	if !ok || canvas.Canvas == nil || canvas.Canvas.Kind != types.Canvas2DSchematicSVG {
+		t.Fatalf("schematic canvas missing or wrong kind: %+v", canvas)
 	}
 	table, ok := controlByID(controls, membersControlID)
 	if !ok || len(table.TableRows) == 0 || table.Value == "" {
 		t.Errorf("members table empty or unselected: rows=%d value=%q", len(table.TableRows), table.Value)
 	}
-	place, ok := controlByID(controls, "place")
-	if !ok || place.CommandID != PlaceCommandID {
-		t.Errorf("place button command = %q, want %q", place.CommandID, PlaceCommandID)
+	if win.Footer == nil || win.Footer.PrimaryCommandID != PlaceCommandID || win.Footer.PrimaryLabel != "Place Standard Part" {
+		t.Errorf("footer = %+v, want Place Standard Part wired to %q", win.Footer, PlaceCommandID)
 	}
 }
 
 // TestWasherTextSizeColumn checks a family keyed on a text "size" column renders its sizes as
-// nominal designations (M6..M12) in the members table rather than numeric labels — selecting it
-// explicitly (via the catalog tree control) so the check does not depend on which family sorts
-// first as the default.
+// nominal designations (M6..M12) in the members table rather than numeric labels.
 func TestWasherTextSizeColumn(t *testing.T) {
 	e := NewEngine(newFakeHost())
 	e.applySelection(catalogControlID, "din125-washer")
@@ -68,9 +85,6 @@ func TestWasherTextSizeColumn(t *testing.T) {
 	}
 	fam := mustFamily(t, e)
 	rows := tableRows(fam)
-	// Sizes render as nominal "M…" designations, not numeric labels. The table spans the full
-	// preferred series, so assert the designation format plus that both M6 and M12 rows exist
-	// (rather than pinning the first row, which is now the smallest size M1.6).
 	if len(rows) == 0 || !strings.HasPrefix(rows[0].Cells[0], "M") {
 		t.Errorf("first washer row = %+v, want an \"M…\" size designation", rows)
 	}
@@ -98,13 +112,11 @@ func familyIDs(fams []*catalog.Family) []string {
 	return out
 }
 
-// TestSelectionCascade checks that a standard filter narrows the filtered family set, choosing a
-// family (via the catalog tree control) switches the members table, and choosing a member (via
-// the members table control) updates the selected member.
+// TestSelectionCascade checks standard filtering, family tree selection, and member table selection.
 func TestSelectionCascade(t *testing.T) {
 	e := NewEngine(newFakeHost())
 
-	e.applySelection(standardControlID, "ISO") // narrows the browse tree to ISO families
+	e.applySelection(standardControlID, "ISO")
 	if e.sel.standard != "ISO" {
 		t.Fatalf("standard = %q, want ISO", e.sel.standard)
 	}
@@ -113,25 +125,21 @@ func TestSelectionCascade(t *testing.T) {
 	}
 
 	e.applySelection(catalogControlID, "iso4017-hex-bolt")
-	e.applySelection(membersControlID, "d=12,l=60") // ISO 4017 M12x60
+	e.applySelection(membersControlID, "d=12,l=60")
 	if e.sel.familyID != "iso4017-hex-bolt" || e.sel.memberKey != "d=12,l=60" {
 		t.Errorf("selection = %q/%q, want iso4017-hex-bolt / d=12,l=60", e.sel.familyID, e.sel.memberKey)
 	}
 
-	// Clearing the standard filter restores every family.
 	e.applySelection(standardControlID, allOption)
 	if got := len(e.filteredFamilies(e.sel)); got != e.catalog.Len() {
 		t.Errorf("filtered families after clearing filter = %d, want all %d", got, e.catalog.Len())
 	}
 }
 
-// TestSearchNarrowsAndSelects is the F1 acceptance check: typing a search query narrows the
-// filtered family set to matching families and re-picks a valid family, and clearing the search
-// restores all.
+// TestSearchNarrowsAndSelects checks search filtering and automatic family selection.
 func TestSearchNarrowsAndSelects(t *testing.T) {
 	e := NewEngine(newFakeHost())
 
-	// Searching a bearing designation narrows the filtered families to that family and selects it.
 	e.applySelection(searchControlID, "6205")
 	fams := e.filteredFamilies(e.sel)
 	if len(fams) != 1 || fams[0].ID != "iso15-deep-groove-ball-bearing" {
@@ -140,13 +148,10 @@ func TestSearchNarrowsAndSelects(t *testing.T) {
 	if e.sel.familyID != "iso15-deep-groove-ball-bearing" {
 		t.Errorf("family after search = %q, want the ball bearing", e.sel.familyID)
 	}
-
-	// The searched size is offered in the now-selected family's members table.
 	if !anyRowCellEquals(tableRows(mustFamily(t, e)), "6205") {
 		t.Errorf("table rows after 6205 search = %+v, want a 6205 row", tableRows(mustFamily(t, e)))
 	}
 
-	// Clearing the search restores every family.
 	e.applySelection(searchControlID, "")
 	if got := len(e.filteredFamilies(e.sel)); got != e.catalog.Len() {
 		t.Errorf("filtered families after clearing search = %d, want all %d", got, e.catalog.Len())
@@ -163,42 +168,34 @@ func mustFamily(t *testing.T, e *Engine) *catalog.Family {
 	return fam
 }
 
-// TestSelectFamilyAndCategory covers picking a family by ID (via the catalog tree control) and
-// filtering by category.
+// TestSelectFamilyAndCategory covers picking a family by ID and filtering by category.
 func TestSelectFamilyAndCategory(t *testing.T) {
 	e := NewEngine(newFakeHost())
 
-	// Filtering by the top-level category keeps the fastener families: 13 metric (2 hex bolts,
-	// 3 socket screws, 3 hex nuts, 3 washers, 2 studs) plus 4 ANSI inch (hex bolt, hex nut,
-	// washer, socket-head cap screw).
 	e.applySelection(categoryControlID, "Fasteners")
 	if e.sel.category != "Fasteners" || len(e.filteredFamilies(e.sel)) != 17 {
 		t.Fatalf("category=Fasteners: cat=%q families=%v", e.sel.category, familyIDs(e.filteredFamilies(e.sel)))
 	}
 
-	// Choosing a family by ID (a tree-node click) switches to it and re-picks its first size.
 	e.applySelection(catalogControlID, "iso4017-hex-bolt")
 	if e.sel.familyID != "iso4017-hex-bolt" {
 		t.Errorf("family after tree select = %q, want iso4017-hex-bolt", e.sel.familyID)
 	}
-	// Re-picks the family's first (smallest) size, now M1.6 at the head of the preferred series.
 	if e.sel.memberKey != "d=1.6,l=8" {
 		t.Errorf("member after family switch = %q, want the first size d=1.6,l=8", e.sel.memberKey)
 	}
 
-	// An unknown category clears the family list.
 	e.applySelection(categoryControlID, "Nonexistent")
 	if e.sel.familyID != "" {
 		t.Errorf("family under empty category = %q, want none", e.sel.familyID)
 	}
 }
 
-// TestPlaceSelection places the current selection through the same path the Place button and
-// headless command use.
+// TestPlaceSelection places the current selection through the same path the footer button uses.
 func TestPlaceSelection(t *testing.T) {
 	host := newFakeHost()
 	e, _ := engineWith(t, host, "hex_bolt")
-	e.applySelection(catalogControlID, "iso4017-hex-bolt") // pick the hex bolt + its first size
+	e.applySelection(catalogControlID, "iso4017-hex-bolt")
 
 	e.placeSelection()
 
@@ -213,12 +210,10 @@ func TestPlaceSelection(t *testing.T) {
 	}
 }
 
-// TestPlaceSelectionReportsGeneratorGap surfaces a missing generator on the status bar rather
-// than failing silently. The engine here registers only hex_bolt, so selecting the hex-nut
-// family (generator "hex_nut", absent from this registry) and placing must report the gap.
+// TestPlaceSelectionReportsGeneratorGap surfaces a missing generator on the status bar.
 func TestPlaceSelectionReportsGeneratorGap(t *testing.T) {
 	host := newFakeHost()
-	e, _ := engineWith(t, host, "hex_bolt") // hex_nut deliberately NOT registered
+	e, _ := engineWith(t, host, "hex_bolt")
 	e.applySelection(catalogControlID, "din934-hex-nut")
 	e.placeSelection()
 	if !strings.Contains(host.status, "not registered") {
@@ -226,11 +221,16 @@ func TestPlaceSelectionReportsGeneratorGap(t *testing.T) {
 	}
 }
 
-// TestCatalogErrorControls renders a visible error when the catalogue is unavailable.
+// TestCatalogErrorControls renders a visible error callout when the catalogue is unavailable.
 func TestCatalogErrorControls(t *testing.T) {
 	controls := catalogErrorControls(nil)
 	if _, ok := controlByID(controls, "err"); !ok {
-		t.Error("catalogErrorControls has no error label")
+		t.Error("catalogErrorControls(nil) has no error control")
+	}
+	withErr := catalogErrorControls(errors.New("corrupt json"))
+	errCtrl, ok := controlByID(withErr, "err")
+	if !ok || !strings.Contains(errCtrl.Text, "corrupt json") {
+		t.Errorf("catalogErrorControls(err) = %+v, want error message included", errCtrl)
 	}
 }
 
@@ -244,19 +244,21 @@ func contains(xs []string, s string) bool {
 	return false
 }
 
-// browserControls must expose a PanelTree and a PanelTable (the browse surface) plus the Place
-// button, and keep the Category/Standard/Search filters. The old Part/Size dropdowns are gone.
-func TestBrowserControlsHasTreeAndTable(t *testing.T) {
+// TestBrowserControlsHasAccordionsCanvasTreeAndTable verifies the nested inspector vocabulary.
+func TestBrowserControlsHasAccordionsCanvasTreeAndTable(t *testing.T) {
 	e, _ := engineWith(t, newFakeHost())
 	controls := e.browserControls(e.defaultSelection())
 	kinds := map[types.PanelControlKind]int{}
-	for _, c := range controls {
-		kinds[c.Kind]++
+	countKinds(controls, kinds)
+	if kinds[types.PanelAccordion] != 3 {
+		t.Fatalf("accordions = %d, want 3", kinds[types.PanelAccordion])
 	}
-	if kinds[types.PanelTree] != 1 || kinds[types.PanelTable] != 1 {
-		t.Fatalf("want exactly one tree and one table, got tree=%d table=%d", kinds[types.PanelTree], kinds[types.PanelTable])
+	if kinds[types.PanelTree] != 1 || kinds[types.PanelTable] != 1 || kinds[types.PanelCanvas2D] != 1 {
+		t.Fatalf("want 1 tree, 1 table, 1 canvas2d; got tree=%d table=%d canvas=%d",
+			kinds[types.PanelTree], kinds[types.PanelTable], kinds[types.PanelCanvas2D])
 	}
-	if kinds[types.PanelDropdown] < 2 { // Category + Standard filters remain
-		t.Fatalf("want the Category/Standard filter dropdowns retained, got %d dropdowns", kinds[types.PanelDropdown])
+	if kinds[types.PanelDropdown] < 2 || kinds[types.PanelValueEditor] < 1 {
+		t.Fatalf("want >=2 dropdowns and >=1 numeric valueEditor, got dropdown=%d valueEditor=%d",
+			kinds[types.PanelDropdown], kinds[types.PanelValueEditor])
 	}
 }

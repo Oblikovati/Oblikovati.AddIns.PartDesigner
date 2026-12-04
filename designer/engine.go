@@ -18,33 +18,35 @@ import (
 	"oblikovati.org/part-designer/designer/catalog"
 )
 
-// HostCaller is the transport the engine talks to the host through — exactly the
-// api/client Caller contract, supplied by the cgo shell at Activate (or a fake in tests).
-// Keeping it an interface here keeps this package cgo-free and testable.
+// legacyShowCommandID preserves event routing if an older script dispatches PartDesigner.Show.
+const legacyShowCommandID = "PartDesigner.Show"
+
+// HostCaller is the transport the engine talks to the host through — the api/client
+// Caller contract supplied by the cgo or WASM shell at Activate (or a fake in tests).
 type HostCaller interface {
 	Call(method string, req []byte) ([]byte, error)
 }
 
 // Engine drives the host to browse and place standard parts: it owns the standards
-// catalogue and the generator registry, and turns a chosen family+member into a placed,
-// stamped, parametric part (see placement.go). The panel browser (A5) reads the catalogue;
-// the ribbon button + placeholder panel are the A1 scaffold.
+// catalogue and generator registry, registers the Tier 3 Inspector commands on startup,
+// and opens the Right Dock inspector on demand when invoked.
 type Engine struct {
 	host    HostCaller
 	api     *client.Client
 	catalog *catalog.Catalog
-	catErr  error // catalogue load error, surfaced by operations that need it
+	catErr  error
 	gens    *build.Registry
 
-	mu    sync.Mutex // guards sel + bound
-	sel   panelState // the panel's current cascading selection
-	bound bool       // the active document is a stamped Part Designer part, so a size change re-drives it in place (Change-Size)
+	mu        sync.Mutex
+	sel       panelState
+	bound     bool // active document is a stamped Part Designer part (Change-Size mode)
+	panelOpen bool // true once the Right Dock inspector has been opened on demand
 }
 
 // NewEngine binds the engine to the host transport, loading the embedded standards catalogue
-// and the built-in generator registry. A catalogue load failure (a malformed embedded table,
-// which the build/tests guard against) is stored and surfaced by the operations that need
-// it, so a bad table never crashes the host at Activate. The panel opens on the first family.
+// and the built-in generator registry without making any eager host RPC calls.
+//
+//	eng := designer.NewEngine(caller)
 func NewEngine(host HostCaller) *Engine {
 	cat, err := catalog.Load()
 	e := &Engine{
@@ -55,34 +57,37 @@ func NewEngine(host HostCaller) *Engine {
 	return e
 }
 
-// Catalog exposes the loaded standards catalogue (nil if it failed to load) for the panel
-// browser.
+// Catalog exposes the loaded standards catalogue (nil if it failed to load).
+//
+//	cat := eng.Catalog()
 func (e *Engine) Catalog() *catalog.Catalog { return e.catalog }
 
-// API exposes the underlying typed client (used by the panel + placement code).
+// API exposes the underlying typed host client.
+//
+//	cli := eng.API()
 func (e *Engine) API() *client.Client { return e.api }
 
-// Setup performs the one-time host-facing initialization: register the ribbon command and
-// show the dockable panel. It MUST NOT run on the host's session goroutine (e.g. directly
-// inside the C-ABI Activate) — those host calls block until the frame loop drains the
-// dispatcher, so calling them on the session goroutine before the loop starts deadlocks
-// the head. The cgo shell runs Setup on its own goroutine, where the live frame loop
-// drains the calls. Errors are returned for logging; partial setup never crashes the host.
-func (e *Engine) Setup() error {
-	if err := e.RegisterCommands(); err != nil {
-		return err
-	}
-	_, err := e.ShowPanel()
-	return err
+// Start registers the add-in's ribbon launcher and panel action commands without eagerly
+// creating or showing the dockable inspector window (StartupOnDemand).
+//
+//	err := eng.Start()
+func (e *Engine) Start() error {
+	return e.RegisterCommands()
 }
 
-// Notify receives host event bytes: a command (the Show button or the Place command) or a
-// panel dropdown edit.
+// Setup performs the one-time host-facing initialization off the session goroutine,
+// delegating to Start so commands register without cold-startup dock clutter.
 //
-// CRITICAL: Notify is invoked ON the host's session goroutine (events are emitted from
-// inside the frame loop). A host call from this goroutine blocks until the frame loop
-// drains the dispatcher — which cannot happen while we're still inside it — so any host
-// work is dispatched to a SEPARATE goroutine, where the live frame loop drains its calls.
+//	err := eng.Setup()
+func (e *Engine) Setup() error {
+	return e.Start()
+}
+
+// Notify receives host push events (command execution, panel control edits, document
+// activation, and dockable window visibility changes) and dispatches any host RPC work
+// onto a separate goroutine so the host session goroutine never blocks.
+//
+//	eng.Notify(rawEventJSON)
 func (e *Engine) Notify(ev []byte) {
 	var hdr struct {
 		Type string `json:"type"`
@@ -95,14 +100,14 @@ func (e *Engine) Notify(ev []byte) {
 		e.handleCommand(ev)
 	case wire.EventPanelValueChanged:
 		e.handlePanelEdit(ev)
+	case wire.EventDockableWindowChanged:
+		e.handleWindowVisibility(ev)
 	case wire.EventDocumentActivated:
-		go e.bindActiveDocument() // reads the stamp + re-shows off the session goroutine
+		go e.bindActiveDocument()
 	}
 }
 
-// handleCommand routes the add-in's commands: the "Part Designer" button (re)opens the
-// panel; the Place command places the current selection. Both make host calls (which
-// deadlock inline — see Notify), so they run on their own goroutines.
+// handleCommand routes OpenCommandID (and legacy Show) to ShowPanel and PlaceCommandID to placement.
 func (e *Engine) handleCommand(ev []byte) {
 	var c struct {
 		Command string `json:"command"`
@@ -111,17 +116,25 @@ func (e *Engine) handleCommand(ev []byte) {
 		return
 	}
 	switch c.Command {
-	case ShowCommandID:
+	case OpenCommandID, legacyShowCommandID:
 		go func() { _, _ = e.ShowPanel() }()
 	case PlaceCommandID:
 		go e.placeSelection()
 	}
 }
 
-// handlePanelEdit applies one control edit (filter, tree, or table selection) to the browse
-// selection and re-shows the panel with the updated downstream choices. The selection mutation
-// is cheap (no host call) and safe on the session goroutine; the re-show makes host calls, so it
-// runs on its own.
+// handleWindowVisibility tracks whether the Right Dock inspector is currently open.
+func (e *Engine) handleWindowVisibility(ev []byte) {
+	var chg wire.DockableWindowChangedEvent
+	if json.Unmarshal(ev, &chg) != nil || chg.ID != PanelID {
+		return
+	}
+	e.mu.Lock()
+	e.panelOpen = chg.Visible
+	e.mu.Unlock()
+}
+
+// handlePanelEdit applies a filter, tree, table, or parameter edit and refreshes the inspector.
 func (e *Engine) handlePanelEdit(ev []byte) {
 	var p struct {
 		WindowID  string `json:"windowId"`
@@ -136,39 +149,56 @@ func (e *Engine) handlePanelEdit(ev []byte) {
 	resize := e.bound && p.ControlID == membersControlID
 	memberKey := e.sel.memberKey
 	e.mu.Unlock()
-	// When the panel is bound to a stamped part, choosing a different member row re-drives that
-	// document in place (Change-Size) rather than only updating the browse selection.
-	go func() {
-		if resize {
-			_ = e.ChangeSize(memberKey)
-		}
-		_, _ = e.ShowPanel()
-	}()
+	go e.refreshAfterEdit(resize, memberKey)
 }
 
-// placeSelection places the panel's current Part + Size selection (the Place button and the
-// headless Place command both land here), reporting the outcome on the host status bar so a
-// failure is visible rather than silently producing nothing.
+// refreshAfterEdit re-drives a bound document when its size row changed, then updates the panel.
+func (e *Engine) refreshAfterEdit(resize bool, memberKey string) {
+	if resize {
+		_ = e.ChangeSize(memberKey)
+	}
+	_, _ = e.ShowPanel()
+}
+
+// placeSelection places the inspector's current family, member, and parameter overrides.
 func (e *Engine) placeSelection() {
-	e.mu.Lock()
-	sel := e.sel
-	e.mu.Unlock()
-	if sel.familyID == "" || sel.memberKey == "" {
-		_, _ = e.api.Status().SetText("Part Designer: choose a part and size first")
+	sel := e.snapshotSelection()
+	if msg := validatePlaceableSelection(sel); msg != "" {
+		_, _ = e.api.Status().SetText(msg)
 		return
 	}
-	res, err := e.Place(sel.familyID, sel.memberKey)
+	res, err := e.placeWithOverrides(sel.familyID, sel.memberKey, sel.overrides)
 	if err != nil {
 		_, _ = e.api.Status().SetText("Part Designer: " + err.Error())
 		return
 	}
+	_, _ = e.api.Status().SetText(placedStatusMessage(sel, res))
+	e.bindActiveDocument()
+}
+
+// snapshotSelection returns an immutable copy of the current panel state under the engine lock.
+func (e *Engine) snapshotSelection() panelState {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.sel.clone()
+}
+
+// validatePlaceableSelection returns a status-bar diagnostic when placement cannot proceed.
+func validatePlaceableSelection(sel panelState) string {
+	if sel.familyID == "" || sel.memberKey == "" {
+		return "Part Designer: choose a part and size first"
+	}
+	if len(sel.paramErrors) > 0 {
+		return "Part Designer: fix invalid parameter values before placing"
+	}
+	return ""
+}
+
+// placedStatusMessage formats the confirmation shown on the host status bar after placement.
+func placedStatusMessage(sel panelState, res PlaceResult) string {
 	msg := fmt.Sprintf("Part Designer: placed %s %s", sel.familyID, sel.memberKey)
 	if res.Occurrence {
 		msg += " (occurrence added to the active assembly)"
 	}
-	_, _ = e.api.Status().SetText(msg)
-	// Bind the panel to the just-placed part so an immediate Size change re-drives it. The
-	// document.activated event fired during creation, BEFORE the stamp was applied, so it left
-	// the panel unbound; reconcile now that the part is stamped (unless an assembly is active).
-	e.bindActiveDocument()
+	return msg
 }

@@ -4,84 +4,106 @@ package designer
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"oblikovati.org/api/types"
 	"oblikovati.org/api/wire"
 )
 
-// TestSetupRegistersButtonAndShowsPanel is the A1 acceptance check: activating the add-in
-// must register the "Part Designer" ribbon button (with its glyph + large style) and the
-// headless Place command, and show the dockable panel — the host-facing effects the cgo
-// shell triggers on a background goroutine at Activate.
-func TestSetupRegistersButtonAndShowsPanel(t *testing.T) {
+// TestSetupRegistersCommandsWithoutEagerPanel verifies Tier 3 StartupOnDemand behavior:
+// Setup() registers the Tools > Content Library ribbon launcher (PartDesigner.Open) and
+// the PlacementPanelAction command (PartDesigner.Place), without eagerly popping open
+// the Right Dock inspector window on cold startup.
+func TestSetupRegistersCommandsWithoutEagerPanel(t *testing.T) {
 	host := newFakeHost()
 	if err := NewEngine(host).Setup(); err != nil {
 		t.Fatalf("Setup() error = %v", err)
 	}
 
 	if len(host.commands) != 2 {
-		t.Fatalf("commands registered = %d, want 2 (Show + Place) (%v)", len(host.commands), host.methods)
+		t.Fatalf("commands registered = %d, want 2 (Open + Place) (%v)", len(host.commands), host.methods)
 	}
-	cmd := host.commands[0] // createShowCommand runs first
-	if cmd.ID != ShowCommandID {
-		t.Errorf("command ID = %q, want %q", cmd.ID, ShowCommandID)
+	openCmd := host.commands[0]
+	if openCmd.ID != OpenCommandID {
+		t.Errorf("launcher ID = %q, want %q", openCmd.ID, OpenCommandID)
 	}
-	if cmd.DisplayName != "Part Designer" {
-		t.Errorf("command DisplayName = %q, want %q", cmd.DisplayName, "Part Designer")
+	if openCmd.DisplayName != "Part Designer" {
+		t.Errorf("launcher DisplayName = %q, want %q", openCmd.DisplayName, "Part Designer")
 	}
-	if cmd.ButtonStyle != types.LargeIconButton {
-		t.Errorf("command ButtonStyle = %v, want LargeIconButton", cmd.ButtonStyle)
+	if openCmd.Tab != "Tools" || openCmd.Category != "Content Library" {
+		t.Errorf("launcher placement = %q / %q, want Tools / Content Library", openCmd.Tab, openCmd.Category)
 	}
-	if cmd.IconSVG == "" {
-		t.Error("command IconSVG is empty; the ribbon button must ship its glyph")
+	if openCmd.Ribbon != types.PartRibbon {
+		t.Errorf("launcher Ribbon = %q, want %q", openCmd.Ribbon, types.PartRibbon)
 	}
-	if host.commands[1].ID != PlaceCommandID {
-		t.Errorf("second command = %q, want the headless %q", host.commands[1].ID, PlaceCommandID)
+	wantRibbons := []types.RibbonKey{types.ZeroDocRibbon, types.PartRibbon, types.AssemblyRibbon}
+	if !slices.Equal(openCmd.Ribbons, wantRibbons) {
+		t.Errorf("launcher Ribbons = %v, want %v", openCmd.Ribbons, wantRibbons)
+	}
+	if openCmd.ButtonStyle != types.LargeIconButton || openCmd.Placement != types.PlacementRibbon {
+		t.Errorf("launcher style/placement = %v / %v, want LargeIconButton / PlacementRibbon", openCmd.ButtonStyle, openCmd.Placement)
+	}
+	if openCmd.IconSVG == "" {
+		t.Error("launcher IconSVG is empty; want embedded 32px SVG")
 	}
 
-	if len(host.windows) != 1 {
-		t.Fatalf("dockable windows shown = %d, want 1", len(host.windows))
+	placeCmd := host.commands[1]
+	if placeCmd.ID != PlaceCommandID {
+		t.Errorf("action command ID = %q, want %q", placeCmd.ID, PlaceCommandID)
 	}
-	win := host.windows[0]
-	if win.ID != PanelID {
-		t.Errorf("panel ID = %q, want %q", win.ID, PanelID)
+	if placeCmd.Placement != types.PlacementPanelAction {
+		t.Errorf("action command Placement = %v, want PlacementPanelAction", placeCmd.Placement)
 	}
-	if !win.Visible {
-		t.Error("panel Visible = false, want true")
+	if placeCmd.IconSVG == "" || placeCmd.IconSmallSVG == "" {
+		t.Error("action command IconSVG / IconSmallSVG must ship embedded 16px SVG")
 	}
-	if len(win.Controls) == 0 {
-		t.Error("panel has no controls; want at least the placeholder heading")
+
+	if len(host.windows) != 0 {
+		t.Fatalf("dockable windows shown during Setup() = %d, want 0 (StartupOnDemand)", len(host.windows))
 	}
 }
 
-// TestNotifyShowCommandReopensPanel checks the event path: a command.started for the Part
-// Designer button re-shows the panel. The work is dispatched to a goroutine (host calls on
-// the session goroutine deadlock the head), so the test synchronizes on the panel appearing.
-func TestNotifyShowCommandReopensPanel(t *testing.T) {
-	host := &fakeHost{}
+// TestNotifyOpenCommandShowsRightDockInspector verifies clicking Part Designer creates and shows
+// the Right Dock inspector with DockRight, PreferredWidth 320, StartupOnDemand, and pinned Footer.
+func TestNotifyOpenCommandShowsRightDockInspector(t *testing.T) {
+	host := newFakeHost()
 	e := NewEngine(host)
 
-	ev, err := json.Marshal(map[string]string{"type": wire.EventCommandStarted, "command": ShowCommandID})
+	ev, err := json.Marshal(map[string]string{"type": wire.EventCommandStarted, "command": OpenCommandID})
 	if err != nil {
 		t.Fatalf("marshal event: %v", err)
 	}
 	e.Notify(ev)
 
 	waitFor(t, func() bool { return host.called(wire.MethodDockableWindowsSet) },
-		"Notify(command.started) never re-showed the panel")
+		"Notify(command.started PartDesigner.Open) never opened the inspector")
+
+	host.mu.Lock()
+	win := host.windows[0]
+	host.mu.Unlock()
+
+	if win.ID != PanelID || !win.Visible || win.Dock != types.DockRight {
+		t.Errorf("window = {ID:%q Visible:%v Dock:%v}, want visible DockRight %q", win.ID, win.Visible, win.Dock, PanelID)
+	}
+	if win.Placement == nil || win.Placement.PreferredWidth != InspectorDefaultWidth || win.Placement.Startup != types.StartupOnDemand {
+		t.Errorf("window Placement = %+v, want PreferredWidth=320 StartupOnDemand", win.Placement)
+	}
+	if win.Footer == nil || win.Footer.PrimaryLabel != "Place Standard Part" || win.Footer.PrimaryCommandID != PlaceCommandID {
+		t.Errorf("window Footer = %+v, want Place Standard Part -> %s", win.Footer, PlaceCommandID)
+	}
 }
 
-// TestNotifyIgnoresUnknownEvents ensures malformed events and unknown commands make no host
-// calls — the engine must not react to traffic it does not own. (document.activated IS owned —
-// it dispatches bindActiveDocument on its own goroutine; that path is covered synchronously in
-// binding_test.go, and is excluded here so this test makes no async host calls to race against.)
+// TestNotifyIgnoresUnknownEvents ensures malformed events and unknown commands make no host calls.
 func TestNotifyIgnoresUnknownEvents(t *testing.T) {
-	host := &fakeHost{}
+	host := newFakeHost()
 	e := NewEngine(host)
 
 	e.Notify([]byte(`not json`))
 	e.Notify([]byte(`{"type":"command.started","command":"SomeOther.Command"}`))
+	e.Notify([]byte(`{"type":"command.started","command":123}`))
+	e.Notify([]byte(`{"type":"panel.valueChanged","windowId":"other.panel","controlId":"search","value":"M8"}`))
+	e.Notify([]byte(`{"type":"dockableWindow.changed","id":"other.panel","visible":true}`))
 
 	if len(host.methods) != 0 {
 		t.Errorf("engine made host calls for unowned events: %v", host.methods)

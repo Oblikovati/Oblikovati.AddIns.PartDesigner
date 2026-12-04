@@ -1,7 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-  <rect x="1" y="1" width="22" height="22" rx="4" fill="#00ff00" stroke="none"/>
-  <polygon points="8,3 14,3 17,7.5 14,12 8,12 5,7.5"/>
-  <path d="M9.5 12 V20 M12.5 12 V20"/>
-  <path d="M9.5 14.5 H12.5 M9.5 16.5 H12.5 M9.5 18.5 H12.5"/>
-  <circle cx="11" cy="7.5" r="1.5" fill="#ff0000" stroke="none"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Standard Part Designer">
+  <title>Standard Part Designer</title>
+  <desc>2.5D ISO hex bolt, precision bearing ring, and parametric dimension callout.</desc>
+  <g id="layer-body">
+    <rect x="24" y="25" width="14" height="29" rx="2" class="f-icon-body-front s-icon-body-stroke" fill="#9EA6B8" stroke="#181B22" stroke-width="2.0"/>
+    <path d="M24.5,33 H37.5 M24.5,39.5 H37.5 M24.5,46 H37.5" class="s-icon-body-stroke" stroke="#181B22" stroke-width="1.8"/>
+  </g>
+  <g id="layer-accent">
+    <polygon points="31,8 48,15.5 31,23 14,15.5" class="f-icon-mod-top s-icon-mod-stroke" fill="#B4AAFF" stroke="#1D1840" stroke-width="2.0" stroke-linejoin="round"/>
+    <polygon points="14,15.5 31,23 31,30 14,22.5" class="f-icon-mod-front s-icon-mod-stroke" fill="#8172FA" stroke="#1D1840" stroke-width="2.0" stroke-linejoin="round"/>
+    <polygon points="48,15.5 31,23 31,30 48,22.5" class="f-icon-mod-side s-icon-mod-stroke" fill="#5948D4" stroke="#1D1840" stroke-width="2.0" stroke-linejoin="round"/>
+    <path d="M53,16 V52 M50,16 H56 M50,52 H56" class="s-accent-selection-bright" fill="none" stroke="#2DD4BF" stroke-width="2.2" stroke-linecap="round"/>
+  </g>
 </svg>

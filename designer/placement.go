@@ -18,35 +18,51 @@ type PlaceResult struct {
 	Occurrence bool   // whether an occurrence was also placed into an active assembly
 }
 
-// Place generates and places one standard part: it resolves the family + member, remembers
-// any active assembly, creates and activates a new part document, runs the family's
-// generator to build the DOF-0 parametric part, stamps its identity, and — when an assembly
-// was active — places an occurrence of it into that assembly. Mirrors Inventor's "place a
-// standard part (and drop it into the open assembly)".
+// Place generates and places one standard part from its catalogue family ID and member key,
+// creating a DOF-0 parametric part document and, when an assembly is active, nesting an
+// occurrence of that part into the assembly.
+//
+//	res, err := eng.Place("iso4017-hex-bolt", "d=8,l=40")
 func (e *Engine) Place(familyID, memberKey string) (PlaceResult, error) {
-	fam, member, err := e.resolve(familyID, memberKey)
+	return e.placeWithOverrides(familyID, memberKey, nil)
+}
+
+// placeWithOverrides generates and places one standard part with optional numeric overrides.
+func (e *Engine) placeWithOverrides(familyID, memberKey string, overrides map[string]float64) (PlaceResult, error) {
+	fam, member, gen, err := e.resolvePlaceTarget(familyID, memberKey)
 	if err != nil {
 		return PlaceResult{}, err
 	}
-	gen, ok := e.gens.Get(fam.Generator)
-	if !ok {
-		return PlaceResult{}, fmt.Errorf("family %q needs generator %q, which is not registered", familyID, fam.Generator)
-	}
-	// Capture the active assembly BEFORE creating the part (creating + activating the part
-	// changes the active document).
 	asmID, hasAsm, err := e.activeAssembly()
 	if err != nil {
 		return PlaceResult{}, err
 	}
+	effective := effectiveMember(fam, member, overrides)
+	return e.realizeAndStampPart(fam, effective, gen, asmID, hasAsm)
+}
 
+// resolvePlaceTarget resolves the family, member, and registered PartGenerator for placement.
+func (e *Engine) resolvePlaceTarget(familyID, memberKey string) (*catalog.Family, catalog.Member, build.PartGenerator, error) {
+	fam, member, err := e.resolve(familyID, memberKey)
+	if err != nil {
+		return nil, catalog.Member{}, nil, err
+	}
+	gen, ok := e.gens.Get(fam.Generator)
+	if !ok {
+		return nil, catalog.Member{}, nil, fmt.Errorf("family %q needs generator %q, which is not registered", familyID, fam.Generator)
+	}
+	return fam, member, gen, nil
+}
+
+// realizeAndStampPart builds the parametric part, stamps its provenance, and places any assembly occurrence.
+func (e *Engine) realizeAndStampPart(fam *catalog.Family, member catalog.Member, gen build.PartGenerator, asmID uint64, hasAsm bool) (PlaceResult, error) {
 	docID, name, err := e.generatePart(fam, member, gen)
 	if err != nil {
 		return PlaceResult{DocumentID: docID}, err
 	}
-	if err := e.stampPart(docID, familyID, memberKey); err != nil {
+	if err := e.stampPart(docID, fam.ID, member.Key); err != nil {
 		return PlaceResult{DocumentID: docID}, err
 	}
-
 	res := PlaceResult{DocumentID: docID}
 	if hasAsm {
 		if err := e.placeOccurrence(asmID, docID, name); err != nil {
@@ -57,9 +73,7 @@ func (e *Engine) Place(familyID, memberKey string) (PlaceResult, error) {
 	return res, nil
 }
 
-// generatePart creates + activates a new part document and runs the generator on the member,
-// returning the document id (non-zero once created, so the caller can report it even on a
-// generate failure) and the part's name.
+// generatePart creates + activates a new part document and runs the generator on the member.
 func (e *Engine) generatePart(fam *catalog.Family, member catalog.Member, gen build.PartGenerator) (uint64, string, error) {
 	name := partName(fam, member)
 	docID, err := e.createPart(name)
@@ -73,24 +87,14 @@ func (e *Engine) generatePart(fam *catalog.Family, member catalog.Member, gen bu
 	return docID, name, nil
 }
 
-// ChangeSize re-drives the active Part Designer part to a different member of its own family,
-// in place — the procedural analogue of Inventor's read-only "Change Size". Because the
-// geometry is parameter-driven, re-publishing the new member's parameters and recomputing
-// updates the existing part without rebuilding it.
+// ChangeSize re-drives the active stamped Part Designer document to a different member of its
+// family in place by updating its published parameters and recomputing the model.
+//
+//	err := eng.ChangeSize("d=12,l=60")
 func (e *Engine) ChangeSize(newMemberKey string) error {
-	docID, isPart, err := e.activePart()
+	docID, familyID, err := e.activeStampedIdentity()
 	if err != nil {
 		return err
-	}
-	if !isPart {
-		return fmt.Errorf("no active part document to resize")
-	}
-	familyID, _, stamped, err := e.readStamp(docID)
-	if err != nil {
-		return err
-	}
-	if !stamped {
-		return fmt.Errorf("active document is not a Part Designer part")
 	}
 	fam, member, err := e.resolve(familyID, newMemberKey)
 	if err != nil {
@@ -104,6 +108,25 @@ func (e *Engine) ChangeSize(newMemberKey string) error {
 		return fmt.Errorf("recompute after resize: %w", err)
 	}
 	return e.stampPart(docID, familyID, newMemberKey)
+}
+
+// activeStampedIdentity verifies the active document is a stamped Part Designer part.
+func (e *Engine) activeStampedIdentity() (uint64, string, error) {
+	docID, isPart, err := e.activePart()
+	if err != nil {
+		return 0, "", err
+	}
+	if !isPart {
+		return 0, "", fmt.Errorf("no active part document to resize (got docID=%d)", docID)
+	}
+	familyID, _, stamped, err := e.readStamp(docID)
+	if err != nil {
+		return 0, "", err
+	}
+	if !stamped {
+		return 0, "", fmt.Errorf("active document %d is not a stamped Part Designer part", docID)
+	}
+	return docID, familyID, nil
 }
 
 // resolve looks up a family and one of its members, surfacing a catalogue-load failure.
@@ -122,8 +145,7 @@ func (e *Engine) resolve(familyID, memberKey string) (*catalog.Family, catalog.M
 	return fam, member, nil
 }
 
-// createPart creates a new part document and activates it, so the generator's subsequent
-// sketch/feature/parameter calls target it.
+// createPart creates a new part document and activates it.
 func (e *Engine) createPart(name string) (uint64, error) {
 	doc, err := e.api.Documents().Create(wire.CreateDocumentArgs{Type: "part", Name: name})
 	if err != nil {
@@ -173,9 +195,7 @@ func (e *Engine) activeOfType(docType string) (uint64, bool, error) {
 	return 0, false, nil
 }
 
-// partName is the generated part document's name: the standard plus a compact size label
-// (e.g. "ISO 4017 M8x40"). It is a human label; the stamped attributes carry the exact
-// family + member for round-tripping.
+// partName formats the generated part document's name as "<Standard> <SizeLabel>".
 func partName(fam *catalog.Family, m catalog.Member) string {
 	if label := sizeLabel(fam, m); label != "" {
 		return fam.Standard + " " + label
@@ -183,9 +203,7 @@ func partName(fam *catalog.Family, m catalog.Member) string {
 	return fam.Standard
 }
 
-// sizeLabel joins the member's key-column values compactly (e.g. "8x40" for keys d,l), reusing
-// the shared per-column formatter (memberCellValue) so the members table and this label format
-// numbers identically.
+// sizeLabel joins the member's key-column values compactly (e.g. "8x40" for keys d,l).
 func sizeLabel(fam *catalog.Family, m catalog.Member) string {
 	parts := make([]string, 0, len(fam.KeyColumns))
 	for _, col := range fam.KeyColumns {
