@@ -2,12 +2,10 @@
 
 package designer
 
-// bindActiveDocument reconciles the panel with whatever document just became active: if it is a
-// stamped Part Designer part, the panel switches to that part's family + size and binds, so the
-// panel shows the active part's current size and a Size change re-drives it in place (Change-Size);
-// otherwise the panel unbinds and keeps the user's browse selection. It runs OFF the session
-// goroutine (dispatched from Notify) because it makes host calls (list documents, read attributes,
-// re-show the panel).
+// bindActiveDocument reconciles the inspector state with whichever document just became active:
+// when it is a stamped Part Designer part, the selection switches to its family and size and
+// enters Change-Size mode; otherwise it unbinds. To honor StartupOnDemand, it refreshes the
+// host dockable window only if the inspector is already open.
 func (e *Engine) bindActiveDocument() {
 	familyID, memberKey, ok := e.activeStampedPart()
 	e.mu.Lock()
@@ -15,13 +13,15 @@ func (e *Engine) bindActiveDocument() {
 		e.sel = panelState{familyID: familyID, memberKey: memberKey}
 	}
 	e.bound = ok
+	open := e.panelOpen
 	e.mu.Unlock()
-	_, _ = e.ShowPanel()
+	if open {
+		_, _ = e.ShowPanel()
+	}
 }
 
-// activeStampedPart returns the family + member of the active document when it is a Part Designer
-// part whose stamped family is still in the catalogue, else ok=false. A host or catalogue error is
-// treated as "not a bound part" (the panel simply stays in browse mode rather than surfacing it).
+// activeStampedPart returns the family and member of the active document when it carries a valid
+// Part Designer stamp for a family present in the catalogue.
 func (e *Engine) activeStampedPart() (familyID, memberKey string, ok bool) {
 	docID, isPart, err := e.activePart()
 	if err != nil || !isPart {
@@ -32,7 +32,7 @@ func (e *Engine) activeStampedPart() (familyID, memberKey string, ok bool) {
 		return "", "", false
 	}
 	if _, _, err := e.resolve(familyID, memberKey); err != nil {
-		return "", "", false // the stamped family is no longer in the catalogue
+		return "", "", false
 	}
 	return familyID, memberKey, true
 }

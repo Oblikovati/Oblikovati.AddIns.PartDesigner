@@ -7,54 +7,61 @@ import (
 	"oblikovati.org/api/wire"
 )
 
-// ShowCommandID is the ribbon command the add-in places: it opens the Part Designer window.
-// Browsing and placement happen INSIDE that window, so the ribbon stays a single button.
-const ShowCommandID = "PartDesigner.Show"
+// OpenCommandID is the Tier 3 Inspector ribbon launcher command that opens the
+// Part Designer Right Dock inspector on demand.
+const OpenCommandID = "PartDesigner.Open"
 
-// PlaceCommandID places the panel's current Category/Standard/Part/Size selection. It is
-// registered WITHOUT ribbon placement (headless), so both the panel's Place button (which
-// carries this command id) and a script/MCP `execute_command` funnel through the same path.
+// ShowCommandID aliases OpenCommandID so legacy callers referencing ShowCommandID
+// invoke the same on-demand inspector launcher.
+const ShowCommandID = OpenCommandID
+
+// PlaceCommandID places the inspector's current family, designation, and parameter
+// values. Scoped to PlacementPanelAction so it serves the pinned panel footer and
+// programmatic MCP execution without adding a second ribbon button.
 const PlaceCommandID = "PartDesigner.Place"
 
-// RegisterCommands registers the "Part Designer" ribbon button (with its own SVG glyph) that
-// opens the window, plus the headless Place command the panel button + scripting share.
+// RegisterCommands registers the primary "Part Designer" ribbon launcher on the Tools
+// tab ("Content Library" panel across ZeroDoc, Part, and Assembly ribbons) and the
+// panel-scoped "Place Standard Part" action command.
+//
+//	err := eng.RegisterCommands()
 func (e *Engine) RegisterCommands() error {
-	if err := e.createShowCommand(); err != nil {
+	if err := e.createOpenCommand(); err != nil {
 		return err
 	}
 	return e.createPlaceCommand()
 }
 
-// createShowCommand registers the single ribbon button that opens the window.
-func (e *Engine) createShowCommand() error {
+// createOpenCommand registers the single LargeIconButton launcher on the ribbon.
+func (e *Engine) createOpenCommand() error {
 	_, err := e.api.Commands().Create(wire.CreateCommandArgs{
-		ID:          ShowCommandID,
-		DisplayName: "Part Designer",
-		Category:    "Part Designer",
-		Tooltip:     "Open the Part Designer window to browse and place standard parts.",
-		IconSVG:     partIconSVG,
-		ButtonStyle: types.LargeIconButton,
+		ID:           OpenCommandID,
+		DisplayName:  "Part Designer",
+		Ribbon:       types.PartRibbon,
+		Ribbons:      []types.RibbonKey{types.ZeroDocRibbon, types.PartRibbon, types.AssemblyRibbon},
+		Tab:          "Tools",
+		Category:     "Content Library",
+		TooltipTitle: "Part Designer",
+		Tooltip:      "Open the Part Designer inspector to browse and place standard ISO, DIN, and ANSI parts.",
+		IconSVG:      LauncherIconSVG(),
+		ButtonStyle:  types.LargeIconButton,
+		Placement:    types.PlacementRibbon,
 	})
 	return err
 }
 
-// createPlaceCommand registers the headless Place command (no ribbon placement).
+// createPlaceCommand registers the PlacementPanelAction command wired to the inspector footer.
 func (e *Engine) createPlaceCommand() error {
 	_, err := e.api.Commands().Create(wire.CreateCommandArgs{
-		ID:          PlaceCommandID,
-		DisplayName: "Place Standard Part",
-		Category:    "Part Designer",
-		Tooltip:     "Place the part + size currently selected in the Part Designer window.",
+		ID:           PlaceCommandID,
+		DisplayName:  "Place Standard Part",
+		Category:     "Content Library",
+		TooltipTitle: "Place Standard Part",
+		Tooltip:      "Place the standard part and size currently configured in the Part Designer inspector.",
+		IconSVG:      PlaceActionIconSVG(),
+		IconSmallSVG: PlaceActionIconSVG(),
+		ButtonStyle:  types.SmallIconButton,
+		Placement:    types.PlacementPanelAction,
 	})
 	return err
 }
-
-// partIconSVG is the ribbon button glyph: a hex-bolt head + threaded shank, in the host's
-// icon convention (24×24, #00ff00 backplate, black primary linework, #ff0000 accent),
-// recoloured per theme (Oblikovati#671).
-const partIconSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">` +
-	`<rect x="1" y="1" width="22" height="22" rx="4" fill="#00ff00" stroke="none"/>` +
-	`<polygon points="8,3 14,3 17,7.5 14,12 8,12 5,7.5"/>` +
-	`<path d="M9.5 12 V20 M12.5 12 V20"/>` +
-	`<path d="M9.5 14.5 H12.5 M9.5 16.5 H12.5 M9.5 18.5 H12.5"/>` +
-	`<circle cx="11" cy="7.5" r="1.5" fill="#ff0000" stroke="none"/></svg>`

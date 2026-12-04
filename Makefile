@@ -47,7 +47,7 @@ build-wasm: ## Build the browser WebAssembly (js-wasm) add-in into $(OUT)/
 install: build ## Build then copy the library + manifest into $(ADDINS_DIR)
 	mkdir -p $(ADDINS_DIR)
 	cp $(OUT)/$(LIB) $(ADDINS_DIR)/
-	cp manifest.json $(ADDINS_DIR)/
+	cp manifest.json icon.svg $(ADDINS_DIR)/
 	@echo "installed $(LIB) -> $(ADDINS_DIR)"
 
 test: sync-header ## Run the add-in tests (cgo-free designer + full-stack E2E)

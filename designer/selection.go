@@ -3,29 +3,54 @@
 package designer
 
 import (
+	"maps"
 	"strings"
 
 	"oblikovati.org/part-designer/designer/catalog"
 )
 
-// panelState is the panel's current browse selection: three filters (a top-level category, a
-// standards body — empty = "All" — and a free-text search) narrow the category tree/members
-// table, and a chosen family + member (size) identify what Place builds.
+// panelState holds the inspector's current browse and parameter state: three filters
+// narrow the category tree, a selected family + member identify the standard designation,
+// and optional numeric overrides customize dimensional columns prior to placement.
 type panelState struct {
-	category  string // top-level category segment; "" = all
-	standard  string // standards body (ISO/DIN/ANSI); "" = all
-	search    string // free-text query over family name and size; "" = no search
-	familyID  string
-	memberKey string
+	category    string             // top-level category segment; "" = all
+	standard    string             // standards body (ISO/DIN/ASME/EN/AISC); "" = all
+	search      string             // free-text query over family name and size; "" = no search
+	familyID    string             // selected family leaf ID
+	memberKey   string             // selected table row key
+	overrides   map[string]float64 // user-edited numeric values keyed by Column.Name
+	paramErrors map[string]string  // inline validation errors keyed by Column.Param
 }
 
 // allOption is the dropdown entry that clears a filter.
 const allOption = "All"
 
-// applySelection updates the selection for one control edit (filter dropdown, tree-node click,
-// or table-row click), then reconciles so the downstream choices stay valid (changing a filter
-// re-picks the family; changing the family re-picks the size). The caller holds the engine mutex.
+// clone returns a deep copy of s so background goroutines read an immutable snapshot.
+func (s panelState) clone() panelState {
+	cp := s
+	cp.overrides = maps.Clone(s.overrides)
+	cp.paramErrors = maps.Clone(s.paramErrors)
+	return cp
+}
+
+// applySelection updates the browse state or a numeric parameter override for one control edit.
+// The caller must hold e.mu.
 func (e *Engine) applySelection(controlID, value string) {
+	if paramName, ok := strings.CutPrefix(controlID, paramControlPrefix); ok {
+		e.applyParameterEdit(paramName, value)
+		return
+	}
+	prevFam, prevMem := e.sel.familyID, e.sel.memberKey
+	e.applyBrowseControl(controlID, value)
+	e.sel = e.reconcile(e.sel)
+	if e.sel.familyID != prevFam || e.sel.memberKey != prevMem {
+		e.sel.overrides = nil
+		e.sel.paramErrors = nil
+	}
+}
+
+// applyBrowseControl mutates the filter, tree, or table field targeted by controlID.
+func (e *Engine) applyBrowseControl(controlID, value string) {
 	switch controlID {
 	case categoryControlID:
 		e.sel.category = clearAll(value)
@@ -34,21 +59,18 @@ func (e *Engine) applySelection(controlID, value string) {
 	case searchControlID:
 		e.sel.search = strings.TrimSpace(value)
 	case catalogControlID:
-		if _, ok := e.family(value); ok { // value is a family-leaf ID; category nodes are ignored
+		if _, ok := e.family(value); ok {
 			e.sel.familyID = value
-			e.sel.memberKey = "" // reconcile picks the new family's first size
+			e.sel.memberKey = ""
 		}
 	case membersControlID:
 		e.sel.memberKey = value
 	}
-	e.sel = e.reconcile(e.sel)
 }
 
-// reconcile fixes a selection so its family is one of the currently-filtered families and its
-// member is one of that family's members (falling back to the first of each), so the panel
-// never shows a stale or impossible choice.
+// reconcile ensures familyID and memberKey belong to the currently-filtered family set.
 func (e *Engine) reconcile(sel panelState) panelState {
-	wantMember := sel.memberKey // capture before the reset below
+	wantMember := sel.memberKey
 	fam := pickFamily(e.filteredFamilies(sel), sel.familyID)
 	sel.familyID, sel.memberKey = "", ""
 	if fam != nil {
@@ -58,11 +80,10 @@ func (e *Engine) reconcile(sel panelState) panelState {
 	return sel
 }
 
-// defaultSelection is the initial selection: no filters, the first family + its first size.
+// defaultSelection returns the initial unfiltered selection (first family + first size).
 func (e *Engine) defaultSelection() panelState { return e.reconcile(panelState{}) }
 
-// filteredFamilies returns the families matching all three filters — top-level category, standards
-// body and free-text search (an empty filter matches all) — in catalogue order.
+// filteredFamilies returns the families matching category, standard, and search in catalogue order.
 func (e *Engine) filteredFamilies(sel panelState) []*catalog.Family {
 	if e.catalog == nil {
 		return nil
@@ -70,21 +91,25 @@ func (e *Engine) filteredFamilies(sel panelState) []*catalog.Family {
 	query := strings.ToLower(sel.search)
 	var out []*catalog.Family
 	for _, f := range e.catalog.Families() {
-		if sel.category != "" && (len(f.Category) == 0 || f.Category[0] != sel.category) {
-			continue
+		if matchesFilters(f, sel.category, sel.standard, query) {
+			out = append(out, f)
 		}
-		if sel.standard != "" && f.Body() != sel.standard {
-			continue
-		}
-		if !f.Matches(query) {
-			continue
-		}
-		out = append(out, f)
 	}
 	return out
 }
 
-// family resolves a family by id.
+// matchesFilters reports whether f satisfies the active category, standard, and search filters.
+func matchesFilters(f *catalog.Family, category, standard, query string) bool {
+	if category != "" && (len(f.Category) == 0 || f.Category[0] != category) {
+		return false
+	}
+	if standard != "" && f.Body() != standard {
+		return false
+	}
+	return f.Matches(query)
+}
+
+// family resolves a family by id from the loaded catalogue.
 func (e *Engine) family(id string) (*catalog.Family, bool) {
 	if e.catalog == nil {
 		return nil, false
@@ -92,7 +117,7 @@ func (e *Engine) family(id string) (*catalog.Family, bool) {
 	return e.catalog.Family(id)
 }
 
-// pickFamily returns the family with id, else the first family, else nil.
+// pickFamily returns the family matching id, else the first candidate, else nil.
 func pickFamily(fams []*catalog.Family, id string) *catalog.Family {
 	for _, f := range fams {
 		if f.ID == id {
@@ -105,7 +130,7 @@ func pickFamily(fams []*catalog.Family, id string) *catalog.Family {
 	return nil
 }
 
-// pickMember returns key when it is a member of fam, else the first member's key, else "".
+// pickMember returns key when present in fam, else fam's first member key, else "".
 func pickMember(fam *catalog.Family, key string) string {
 	for _, m := range fam.Members {
 		if m.Key == key {
@@ -118,8 +143,7 @@ func pickMember(fam *catalog.Family, key string) string {
 	return ""
 }
 
-// familyLabel is a family's human name in the Part dropdown: standard + leaf category (e.g.
-// "ISO 4017 Hex Head").
+// familyLabel formats a family's tree leaf caption as "<Standard> <LeafCategory>".
 func familyLabel(f *catalog.Family) string {
 	seg := ""
 	if n := len(f.Category); n > 0 {
@@ -128,7 +152,7 @@ func familyLabel(f *catalog.Family) string {
 	return strings.TrimSpace(f.Standard + " " + seg)
 }
 
-// clearAll maps the "All" sentinel to the empty (no-filter) value.
+// clearAll maps the "All" sentinel to the empty (unfiltered) value.
 func clearAll(value string) string {
 	if value == allOption {
 		return ""
